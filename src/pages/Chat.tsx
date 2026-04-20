@@ -27,6 +27,8 @@ const Chat = () => {
   const [refreshKey, setRefreshKey] = useState(0);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+  // Track whether activeId was set by sidebar selection (needs DB load) or by new conversation creation (don't reload)
+  const loadFromDB = useRef(false);
 
   useEffect(() => {
     document.title = "Research Agent — Chat";
@@ -36,17 +38,19 @@ const Chat = () => {
     if (!authLoading && !user) navigate("/auth", { replace: true });
   }, [user, authLoading, navigate]);
 
-  // Load messages when conversation changes
+  // Load messages only when user selects a conversation from sidebar
   useEffect(() => {
     if (!activeId) { setMessages([]); return; }
+    if (!loadFromDB.current) return; // skip — new conversation created programmatically
+    loadFromDB.current = false;
     (async () => {
       const { data, error } = await supabase
         .from("messages")
         .select("*")
         .eq("conversation_id", activeId)
         .order("created_at", { ascending: true });
-      if (error) { toast.error("Failed to load messages"); return; }
-      setMessages((data || []).map(m => ({
+      if (error || !data) return;
+      setMessages(data.map(m => ({
         id: m.id,
         role: m.role as ChatMessage["role"],
         content: m.content,
@@ -65,18 +69,11 @@ const Chat = () => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
   }, [messages]);
 
-  const ensureConversation = async (firstQuery: string): Promise<string> => {
-    if (activeId) return activeId;
-    const title = firstQuery.length > 50 ? firstQuery.slice(0, 50) + "…" : firstQuery;
-    const { data, error } = await supabase
-      .from("conversations")
-      .insert({ user_id: user!.id, title })
-      .select()
-      .single();
-    if (error || !data) throw new Error("Failed to create conversation");
-    setActiveId(data.id);
-    setRefreshKey(k => k + 1);
-    return data.id;
+  // Called from sidebar — mark that we need to load from DB
+  const handleSelectConversation = (id: string | null) => {
+    loadFromDB.current = true;
+    setActiveId(id);
+    if (!id) setMessages([]);
   };
 
   const handleSubmit = async () => {
@@ -90,58 +87,25 @@ const Chat = () => {
       role: "user",
       content: query,
     };
+    const pendingId = crypto.randomUUID();
     const pendingMsg: ChatMessage = {
-      id: crypto.randomUUID(),
+      id: pendingId,
       role: "assistant",
       content: "",
       pending: true,
     };
     setMessages(m => [...m, userMsg, pendingMsg]);
 
+    const history = messages
+      .filter(m => !m.pending)
+      .map(m => ({ role: m.role, content: m.content }));
+
     try {
-      const convId = await ensureConversation(query);
+      const res = await runResearch({ query, history });
 
-      // Save user message
-      await supabase.from("messages").insert({
-        conversation_id: convId,
-        user_id: user.id,
-        role: "user",
-        content: query,
-      });
-
-      // Build history (exclude the pending msg)
-      const history = messages
-        .filter(m => !m.pending)
-        .map(m => ({ role: m.role, content: m.content }));
-
-      const res = await runResearch({
-        query,
-        conversation_id: convId,
-        history,
-      });
-
-      // Save assistant message
-      const { data: saved } = await supabase
-        .from("messages")
-        .insert({
-          conversation_id: convId,
-          user_id: user.id,
-          role: "assistant",
-          content: res.answer,
-          tool_calls: (res.tool_calls || []) as unknown as never,
-          query_type: res.query_type || null,
-          response_style: res.response_style || null,
-          run_id: res.run_id,
-          metadata: { tools_used: res.tools_used || [], opportunities: res.opportunities || [] } as unknown as never,
-        })
-        .select()
-        .single();
-
-      // Bump conversation updated_at
-      await supabase.from("conversations").update({ updated_at: new Date().toISOString() }).eq("id", convId);
-
-      setMessages(m => m.map(msg => msg.id === pendingMsg.id ? {
-        id: saved?.id || pendingMsg.id,
+      // Show response immediately — no DB wait
+      setMessages(m => m.map(msg => msg.id === pendingId ? {
+        id: pendingId,
         role: "assistant" as const,
         content: res.answer,
         opportunities: res.opportunities || [],
@@ -152,11 +116,48 @@ const Chat = () => {
         toolsUsed: res.tools_used,
         query,
       } : msg));
-      setRefreshKey(k => k + 1);
+
+      // Save to DB in background — never blocks UI, never triggers reload
+      (async () => {
+        try {
+          let convId = activeId;
+          if (!convId) {
+            const title = query.length > 50 ? query.slice(0, 50) + "…" : query;
+            const { data, error } = await supabase
+              .from("conversations")
+              .insert({ user_id: user.id, title })
+              .select()
+              .single();
+            if (!error && data) {
+              convId = data.id;
+              // Set activeId WITHOUT triggering DB reload
+              loadFromDB.current = false;
+              setActiveId(convId);
+              setRefreshKey(k => k + 1);
+            }
+          }
+          if (!convId) return;
+          await supabase.from("messages").insert({ conversation_id: convId, user_id: user.id, role: "user", content: query });
+          await supabase.from("messages").insert({
+            conversation_id: convId,
+            user_id: user.id,
+            role: "assistant",
+            content: res.answer,
+            tool_calls: (res.tool_calls || []) as unknown as never,
+            query_type: res.query_type || null,
+            response_style: res.response_style || null,
+            run_id: res.run_id,
+            metadata: { tools_used: res.tools_used || [], opportunities: res.opportunities || [] } as unknown as never,
+          });
+          await supabase.from("conversations").update({ updated_at: new Date().toISOString() }).eq("id", convId);
+          setRefreshKey(k => k + 1);
+        } catch {/* silent */}
+      })();
+
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Request failed";
       toast.error(msg);
-      setMessages(m => m.map(x => x.id === pendingMsg.id ? {
+      setMessages(m => m.map(x => x.id === pendingId ? {
         ...x,
         pending: false,
         content: `⚠️ ${msg}\n\nMake sure your FastAPI backend is running at \`${import.meta.env.VITE_API_URL || "http://localhost:8000"}\`.`,
@@ -175,7 +176,7 @@ const Chat = () => {
     <div className="h-screen flex bg-background overflow-hidden">
       <Sidebar
         activeId={activeId}
-        onSelect={setActiveId}
+        onSelect={handleSelectConversation}
         refreshKey={refreshKey}
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
