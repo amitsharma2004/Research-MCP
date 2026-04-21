@@ -17,6 +17,15 @@ dist-ssr
 .env.*
 !.env.example
 
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+.venv313/
+*.egg-info/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
